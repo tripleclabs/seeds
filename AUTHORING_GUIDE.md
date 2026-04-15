@@ -59,13 +59,16 @@ mutation {
 
 ### Step 3: Instantiate into a job
 
+`instantiateProductTemplate` always creates a **new** job from the template's latest published version. You can optionally name it via `jobName`; if omitted, the job is named after the template. There is no way to attach an instantiation to a pre-existing job.
+
 ```graphql
 mutation {
   instantiateProductTemplate(input: {
     templateId: "ptl_01JAXYZ..."
-    jobId: "job_01JABC..."
+    jobName: "Spring Catalogue Run"
     quantityOverride: 5000
   }) {
+    job { id name }
     components { id name kind quantity }
     operationCount
     templateVersion
@@ -83,14 +86,17 @@ Each component represents a physical part of the finished product (a cover, a te
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `localId` | String | Yes | Stable ID, unique within the template. Referenced by operations. |
-| `kind` | ComponentKind | Yes | `CONTENT`, `COVER`, `INSERT`, `MAIN`, `TEXT`, `OUTSERT`, or `OTHER` |
+| `kind` | ComponentKind | Yes | `CONTENT`, `COVER`, `INSERT`, `MAIN`, `TEXT`, `DUST_JACKET`, `ENDPAPER`, `OUTSERT`, or `OTHER` |
 | `name` | String | Yes | Display name |
 | `defaultQuantity` | Int | No | Defaults to 1 |
 | `minQuantity` | Int | No | Minimum order quantity (for storefront validation) |
 | `maxQuantity` | Int | No | Maximum order quantity (for storefront validation) |
 | `quantityStep` | Int | No | Quantity increment step (e.g. 50 means quantity must be a multiple of 50) |
 | `totalPages` | Int | No | Expected page count for the component (e.g. 64 for a text block) |
-| `MATERIAL` | String | No | Substrate/paper code. Typically set by the `MATERIAL` config dimension at instantiation. |
+| `material` | String | No | Substrate/paper code. Typically set by the `MATERIAL` config dimension at instantiation. |
+| `sides` | PrintSides | No | `ONE_SIDED`, `TWO_SIDED_HEAD_TO_HEAD`, `TWO_SIDED_HEAD_TO_FOOT` |
+| `spreadType` | SpreadType | No | `SINGLE_PAGE`, `READER_SPREAD`, `PRINTER_SPREAD` |
+| `finishedDimensions` | LayoutDimensionInput | No | Final trimmed `{width, height}` |
 | `colors` | ComponentColorInfoInput | No | Front/back color specs |
 | `layout` | ComponentLayoutInput | No | Substrate size, trim box, bleed |
 | `finishing` | FinishingSpecInput | No | Varnish, die, foil, emboss defaults |
@@ -386,10 +392,11 @@ Gather the customer's choices into a `config` JSON object whose keys match the c
 mutation {
   instantiateProductTemplate(input: {
     templateId: "ptl_01JAXYZ..."
-    jobId: "job_01JABC..."
+    jobName: "Customer Order #1234"
     quantityOverride: 500
-    config: """{ "paper": "silk_170", "size": "a4", "dustJacket": true, "lamination": true }"""
+    config: { paper: "silk_170", size: "a4", dustJacket: true, lamination: true }
   }) {
+    job { id name }
     components { id name kind quantity }
     operationCount
     templateVersion
@@ -398,7 +405,7 @@ mutation {
 }
 ```
 
-The `config` object is validated against the template's `configSchema`. Invalid or missing required values produce errors in the response.
+The `config` argument is a GraphQL `JSON` scalar — pass it as an inline object literal, not a string. It is validated against the template's `configSchema`; invalid or missing required values produce errors in the response.
 
 ## 7. Lifecycle and Versioning
 
@@ -411,12 +418,35 @@ The `config` object is validated against the template's `configSchema`. Invalid 
 
 Every `upsertProductTemplate` call increments `version` and resets `status` to `DRAFT`, even if the template was previously published. This ensures that edits must be explicitly published before they affect new instantiations.
 
+> **Known quirk**: `version` advances on *every* upsert, including repeated draft saves. So a template that has been saved 10 times but never published will read `version: 10, publishedVersion: null`. The `product_template_versions` table only stores *published* snapshots, so the interim version numbers have no persisted record. Treat `publishedVersion` as the only number that matters for reproducibility. (A planned fix will pin `version` so it only advances when a published template is edited or re-published.)
+
 ### Version History
 
 Publishing creates an immutable `ProductTemplateVersion` snapshot.
 
-- **`listProductTemplateVersions(templateId)`** -- returns all published versions, newest first. Each includes `id`, `version`, `publishedBy`, `createdAt`, and a `snapshot` with the full template data.
+- **`listProductTemplateVersions(templateId)`** -- returns all published versions for a template. Each record includes `id`, `productTemplateId`, `version`, `publishedBy`, `createdAt`, and a `snapshot` containing the frozen template data.
 - **`getProductTemplateVersion(templateId, version)`** -- fetches a specific published version's snapshot.
+
+The `snapshot` is a `ProductTemplateVersionSnapshot` and exposes `name`, `description`, `sku`, `isActive`, `tags`, `category`, plus the print-specific `components`, `operations`, and `configSchema`. Use it to inspect exactly what was published at a given version:
+
+```graphql
+query {
+  listProductTemplateVersions(templateId: "ptl_01JAXYZ...") {
+    version
+    createdAt
+    publishedBy
+    snapshot {
+      name
+      sku
+      configSchema
+      components { localId kind name defaultQuantity material totalPages }
+      operations { localId kind name componentLocalId dependsOn defaultParameters }
+    }
+  }
+}
+```
+
+> **Note**: today, `instantiateProductTemplate` always uses the *latest* published version. There is no input field to pin instantiation to a specific historical version — if you need that for reproducing old orders, file an issue.
 
 ## 8. Instantiation
 
@@ -438,9 +468,12 @@ Pass `config` as a JSON string matching the template's `configSchema`. For examp
 ```graphql
 mutation {
   instantiateProductTemplate(input: {
-    templateId: "ptl_01JAXYZ...", jobId: "job_01JABC...", quantityOverride: 500
-    config: """{ "paper": "silk_170", "size": "a4", "dustJacket": false }"""
+    templateId: "ptl_01JAXYZ..."
+    jobName: "Hardcover Order"
+    quantityOverride: 500
+    config: { paper: "silk_170", size: "a4", dustJacket: false }
   }) {
+    job { id name }
     components { id name kind }
     operationCount
     templateVersion
@@ -603,7 +636,10 @@ The complete `upsertProductTemplate` input conforms to this shape:
       "maxQuantity": "int (optional)",
       "quantityStep": "int (optional)",
       "totalPages": "int (optional)",
-      "MATERIAL": "string (optional)",
+      "material": "string (optional)",
+      "sides": "PrintSides enum (optional)",
+      "spreadType": "SpreadType enum (optional)",
+      "finishedDimensions": "LayoutDimensionInput (optional)",
       "colors": "ComponentColorInfoInput (optional)",
       "layout": "ComponentLayoutInput (optional)",
       "finishing": "FinishingSpecInput (optional)"
